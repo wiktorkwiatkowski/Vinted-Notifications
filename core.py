@@ -1,3 +1,4 @@
+import html
 import time
 import db
 import requests
@@ -12,6 +13,20 @@ logger = get_logger(__name__)
 # is answered purely by "have we recorded its id before?". That makes a wiped or
 # freshly seeded database the only real flood risk, and this caps the blast radius.
 MAX_NOTIFICATIONS_PER_RUN = 10
+
+# Consecutive failed runs of a query before a Telegram alert is sent
+FAILURE_ALERT_THRESHOLD = 5
+# Keeps an alert below the Telegram message size limit
+MAX_QUERIES_PER_ALERT = 30
+
+FAILURE_HINTS = {
+    403: "access denied",
+    404: "the Vinted API may have changed",
+    429: "rate limited",
+}
+
+# Consecutive failed runs per query id
+failure_counts = {}
 
 
 def process_query(query, name=None):
@@ -280,13 +295,84 @@ def get_user_country(profile_id):
     return user_country
 
 
-def process_items(queue):
+def describe_failure(error):
+    """
+    Summarize a failed query in a few words.
+
+    Args:
+        error (Exception): The exception raised by the search
+
+    Returns:
+        str: The HTTP status with a hint, or the kind of error
+    """
+    response = getattr(error, "response", None)
+    if response is not None:
+        hint = FAILURE_HINTS.get(response.status_code, "unexpected response")
+        return f"HTTP {response.status_code}, {hint}"
+    if isinstance(error, (requests.ConnectionError, requests.Timeout)):
+        return f"{type(error).__name__}, connection problem"
+    return f"{type(error).__name__}, the Vinted API may have changed"
+
+
+def send_query_alert(alert_queue, header, lines, url):
+    """
+    Put a single alert covering one or more queries in the Telegram queue.
+
+    Args:
+        alert_queue (Queue): The queue read by the Telegram bot
+        header (str): First line of the message
+        lines (list): One line per query
+        url (str): Vinted URL opened by the message button
+    """
+    body = "\n".join(html.escape(line) for line in lines[:MAX_QUERIES_PER_ALERT])
+    alert_queue.put((f"{header}\n{body}", url, "Open Vinted", None, None))
+
+
+def report_query_health(queries, errors, alert_queue):
+    """
+    Alert once when queries keep failing, and once when they work again.
+
+    Args:
+        queries (list): The queries that were just run
+        errors (dict): The exception raised by each failed query, by query id
+        alert_queue (Queue): The queue read by the Telegram bot
+    """
+    failing = []
+    recovered = []
+    for query in queries:
+        name = (query[3] or query[1])[:60]
+        if query[0] in errors:
+            failure_counts[query[0]] = failure_counts.get(query[0], 0) + 1
+            if failure_counts[query[0]] == FAILURE_ALERT_THRESHOLD:
+                failing.append((f"{name}: {describe_failure(errors[query[0]])}", query))
+        elif failure_counts.pop(query[0], 0) >= FAILURE_ALERT_THRESHOLD:
+            recovered.append((name, query))
+
+    if failing:
+        send_query_alert(
+            alert_queue,
+            f"⚠️ {len(failing)} of {len(queries)} queries failed "
+            f"{FAILURE_ALERT_THRESHOLD} times in a row:",
+            [line for line, _ in failing],
+            failing[0][1][1],
+        )
+    if recovered:
+        send_query_alert(
+            alert_queue,
+            f"✅ {len(recovered)} of {len(queries)} queries work again after an outage:",
+            [line for line, _ in recovered],
+            recovered[0][1][1],
+        )
+
+
+def process_items(queue, alert_queue):
     """
     Process all queries from the database, search for items, and put them in the queue.
     Uses the global items_queue by default, but can accept a custom queue for backward compatibility.
 
     Args:
         queue (Queue, optional): The queue to put the items in. Defaults to the global items_queue.
+        alert_queue (Queue): The queue read by the Telegram bot, used for failure alerts.
 
     Returns:
         None
@@ -300,6 +386,7 @@ def process_items(queue):
     # Get the number of items per query from the database
     items_per_query = int(db.get_parameter("items_per_query"))
 
+    errors = {}
     # for each keyword we parse data
     for query in all_queries:
         try:
@@ -307,11 +394,14 @@ def process_items(queue):
         except (requests.RequestException, KeyError, TypeError, ValueError) as e:
             # One failing query must not stop the remaining ones
             logger.error(f"Query failed, retrying next run: {query[1]} ({e})")
+            errors[query[0]] = e
             continue
         # Filter to only include new items. This should reduce the amount of db calls.
         data = [item for item in all_items if item.is_new_item()]
         queue.put((data, query[0]))
         logger.info(f"Scraped {len(data)} items for query: {query[1]}")
+
+    report_query_health(all_queries, errors, alert_queue)
 
 
 def clear_item_queue(items_queue, new_items_queue):

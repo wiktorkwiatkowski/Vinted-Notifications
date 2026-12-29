@@ -29,7 +29,7 @@ scrape_process = None
 current_query_refresh_delay = None
 
 
-def scraper_process(items_queue):
+def scraper_process(items_queue, telegram_queue):
     logger.info("Scrape process started")
 
     # Get the query refresh delay from the database
@@ -41,7 +41,7 @@ def scraper_process(items_queue):
         core.process_items,
         "interval",
         seconds=current_query_refresh_delay,
-        args=[items_queue],
+        args=[items_queue, telegram_queue],
         name="scraper",
     )
     scraper_scheduler.start()
@@ -97,7 +97,7 @@ def telegram_bot_process(queue):
         logger.error(f"Error in telegram bot process: {e}", exc_info=True)
 
 
-def check_refresh_delay(items_queue):
+def check_refresh_delay(items_queue, telegram_queue):
     """Check if the query refresh delay has changed and update the scheduler if needed"""
     global scrape_process, current_query_refresh_delay
 
@@ -123,7 +123,7 @@ def check_refresh_delay(items_queue):
             scrape_process.terminate()
             scrape_process.join()
             scrape_process = multiprocessing.Process(
-                target=scraper_process, args=(items_queue,)
+                target=scraper_process, args=(items_queue, telegram_queue)
             )
             scrape_process.start()
 
@@ -138,7 +138,7 @@ def monitor_processes(items_queue, telegram_queue, rss_queue):
     global telegram_process, rss_process
 
     # Check if the query refresh delay has changed
-    check_refresh_delay(items_queue)
+    check_refresh_delay(items_queue, telegram_queue)
 
     ### TELEGRAM ###
     # Check telegram process status
@@ -228,7 +228,7 @@ if __name__ == "__main__":
     # This process will scrape items and put them in the items_queue
     current_query_refresh_delay = int(db.get_parameter("query_refresh_delay"))
     scrape_process = multiprocessing.Process(
-        target=scraper_process, args=(items_queue,)
+        target=scraper_process, args=(items_queue, telegram_queue)
     )
     scrape_process.start()
 
