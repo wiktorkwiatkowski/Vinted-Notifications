@@ -1,3 +1,4 @@
+import time
 import db
 import requests
 from pyVintedVN import Vinted, requester
@@ -327,6 +328,10 @@ def clear_item_queue(items_queue, new_items_queue):
                 f"First run for query {query_id}: recording {len(data)} item(s) "
                 f"without notifying, so the existing catalogue is not replayed."
             )
+            # With nothing to record, the watermark would stay NULL and the first
+            # matching item to appear later would be mistaken for old catalogue.
+            if not data:
+                db.update_last_timestamp(query_id, int(time.time()))
 
         to_notify = []
         for item in reversed(data):
