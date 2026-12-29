@@ -4,6 +4,7 @@ import sys
 import os
 import db
 import random
+import time
 import requests
 from requests.exceptions import HTTPError
 
@@ -14,6 +15,8 @@ from pyVintedVN.settings import Urls
 
 # Get logger for this module
 logger = get_logger(__name__)
+
+REQUEST_TIMEOUT = 15  # seconds
 
 
 class Requester:
@@ -86,6 +89,10 @@ class Requester:
         Args:
             locale (str): The locale domain to use (e.g., 'www.vinted.fr', 'www.vinted.de')
         """
+        # Tokens are per country: with two of them in the jar, looking one up by
+        # name raises CookieConflictError.
+        if locale != self.locale:
+            self.session.cookies.clear()
         self.locale = locale
         self.VINTED_AUTH_URL = f"https://{locale}/"
         self._refresh_headers()
@@ -161,16 +168,24 @@ class Requester:
         while tried < self.MAX_RETRIES:
             tried += 1
             with self.session.get(
-                url, params=params, headers=self._auth_headers()
+                url,
+                params=params,
+                headers=self._auth_headers(),
+                timeout=REQUEST_TIMEOUT,
             ) as response:
-                if response.status_code == 200:
+                # Retrying right after a rate limit only prolongs it, so leave it
+                # to the next scheduled run.
+                if response.status_code in (200, 429):
                     return response
                 elif response.status_code in (401, 403) and tried < self.MAX_RETRIES:
                     logger.warning(
                         f"Token rejected ({response.status_code}), refreshing {tried}/{self.MAX_RETRIES}"
                     )
+                    time.sleep(2**tried)
                     self.set_cookies()
-                elif tried == self.MAX_RETRIES:
+                elif tried < self.MAX_RETRIES:
+                    time.sleep(2**tried)
+                else:
                     # If we've reached max retries, return the last response
                     # even if it's not a 200 status code
 
@@ -229,13 +244,13 @@ class Requester:
         """
         Reset and fetch new cookies for authentication.
 
-        Clears the current session cookies and makes a HEAD request to the Vinted
+        Clears the current cookies and makes a HEAD request to the Vinted
         www host, which hands back both `access_token_web` (the API bearer token)
         and `anon_id`. HEAD is enough and avoids downloading the ~2MB homepage.
         """
-        self.session.cookies.clear_session_cookies()
+        self.session.cookies.clear()
         try:
-            self.session.head(self.VINTED_AUTH_URL)
+            self.session.head(self.VINTED_AUTH_URL, timeout=REQUEST_TIMEOUT)
             if not self.session.cookies.get("access_token_web"):
                 logger.warning(
                     f"No access_token_web cookie returned by {self.VINTED_AUTH_URL}"
